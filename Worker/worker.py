@@ -29,6 +29,11 @@ S3_ACCESS_KEY = os.getenv("AWS_ACCESS_KEY_ID")
 S3_SECRET_KEY = os.getenv("AWS_SECRET_ACCESS_KEY")
 S3_BUCKET = os.getenv("S3_BUCKET", "hls-output")
 WORK_VOLUME = os.getenv("WORK_VOLUME", "transcoder_work")
+UDP_INPUT_PORT = int(os.getenv("UDP_INPUT_PORT", "1236"))
+MAX_CAPTURE_DURATION_SECONDS = 30 * 60
+
+if not 1 <= UDP_INPUT_PORT <= 65535:
+    raise ValueError("UDP_INPUT_PORT debe estar entre 1 y 65535.")
 
 def validate_public_video_url(video_url: str) -> None:
     parsed_url = urlsplit(video_url)
@@ -128,58 +133,75 @@ def get_video_duration(working_dir: Path) -> float:
 
     return duration_seconds
 
-def transcode_to_hls(
+def run_ffmpeg_to_hls(
     working_dir: Path,
     job_id: str,
     redis_client: redis.Redis,
+    input_source: str,
+    duration_seconds: float,
+    udp_input: bool = False,
 ) -> Path:
     output_dir = working_dir / "hls"
     output_dir.mkdir()
-    duration_seconds = get_video_duration(working_dir)
 
     docker_client = docker.from_env()
     container = None
     last_progress = -1
 
     try:
+        command = [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-nostats",
+            "-progress",
+            "pipe:1",
+            "-stats_period",
+            "1",
+            "-y",
+            "-i",
+            input_source,
+        ]
+        if udp_input:
+            command.extend(["-t", str(duration_seconds)])
+            # Bound wall-clock time too, in case the UDP stream stalls.
+            command = [
+                "timeout",
+                "--signal=INT",
+                "--kill-after=10s",
+                f"{duration_seconds}s",
+                *command,
+            ]
+        command.extend([
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-f",
+            "hls",
+            "-hls_time",
+            "10",
+            "-hls_list_size",
+            "0",
+            "-hls_segment_filename",
+            str(output_dir / "segment_%03d.ts"),
+            str(output_dir / "playlist.m3u8"),
+        ])
+
         container = docker_client.containers.run(
             image=FFMPEG_IMAGE,
-            command=[
-                "ffmpeg",
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-nostats",
-                "-progress",
-                "pipe:1",
-                "-stats_period",
-                "1",
-                "-y",
-                "-i",
-                str(working_dir / "source_video"),
-                "-c:v",
-                "libx264",
-                "-pix_fmt",
-                "yuv420p",
-                "-c:a",
-                "aac",
-                "-f",
-                "hls",
-                "-hls_time",
-                "10",
-                "-hls_list_size",
-                "0",
-                "-hls_segment_filename",
-                str(output_dir / "segment_%03d.ts"),
-                str(output_dir / "playlist.m3u8"),
-            ],
+            command=command,
             volumes={
                 WORK_VOLUME: {
                     "bind": "/shared-work",
                     "mode": "rw",
                 }
             },
-            network_mode="none",
+            network_mode="bridge" if udp_input else "none",
+            ports={f"{UDP_INPUT_PORT}/udp": UDP_INPUT_PORT} if udp_input else None,
             detach=True,
         )
 
@@ -209,7 +231,8 @@ def transcode_to_hls(
                     last_progress = progress
 
         result = container.wait()
-        if result.get("StatusCode") != 0:
+        expected_exit_codes = {0, 124} if udp_input else {0}
+        if result.get("StatusCode") not in expected_exit_codes:
             raise RuntimeError(
                 f"FFmpeg terminó con código {result.get('StatusCode')}."
             )
@@ -225,6 +248,41 @@ def transcode_to_hls(
         raise RuntimeError("FFmpeg no generó la playlist HLS.")
 
     return playlist_path
+
+
+def transcode_to_hls(
+    working_dir: Path,
+    job_id: str,
+    redis_client: redis.Redis,
+) -> Path:
+    duration_seconds = get_video_duration(working_dir)
+    return run_ffmpeg_to_hls(
+        working_dir,
+        job_id,
+        redis_client,
+        str(working_dir / "source_video"),
+        duration_seconds,
+    )
+
+
+def transcode_udp_stream_to_hls(
+    working_dir: Path,
+    job_id: str,
+    redis_client: redis.Redis,
+    duration_seconds: int,
+) -> Path:
+    if not 60 <= duration_seconds <= MAX_CAPTURE_DURATION_SECONDS:
+        raise ValueError("La captura UDP debe durar entre 1 y 30 minutos.")
+
+    return run_ffmpeg_to_hls(
+        working_dir,
+        job_id,
+        redis_client,
+        f"udp://@:{UDP_INPUT_PORT}",
+        duration_seconds,
+        udp_input=True,
+    )
+
 
 def upload_hls_to_storage(
     s3_client: Minio,
@@ -304,14 +362,33 @@ def main():
         try:
             with TemporaryDirectory(dir="/shared-work") as temp_dir:
                 working_dir = Path(temp_dir)
-                destination = working_dir / "source_video"
-                downloaded_bytes = download_video(
-                    job["video_url"],
-                    destination,
-                )
-                print(f"Descarga terminada: {downloaded_bytes} bytes.")
-
-                playlist_path = transcode_to_hls(working_dir, job_id, client)
+                source_type = job.get("source_type", "http")
+                if source_type == "udp":
+                    duration_seconds = job.get("capture_duration_seconds")
+                    if not isinstance(duration_seconds, int):
+                        raise ValueError(
+                            "El trabajo UDP no tiene una duración de captura válida."
+                        )
+                    playlist_path = transcode_udp_stream_to_hls(
+                        working_dir,
+                        job_id,
+                        client,
+                        duration_seconds,
+                    )
+                elif source_type == "http":
+                    destination = working_dir / "source_video"
+                    downloaded_bytes = download_video(
+                        job["video_url"],
+                        destination,
+                    )
+                    print(f"Descarga terminada: {downloaded_bytes} bytes.")
+                    playlist_path = transcode_to_hls(
+                        working_dir,
+                        job_id,
+                        client,
+                    )
+                else:
+                    raise ValueError(f"Tipo de fuente no soportado: {source_type}")
                 print(f"Playlist HLS generada: {playlist_path.name}")
                 playlist_url = upload_hls_to_storage(
                     s3_client,

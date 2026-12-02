@@ -13,6 +13,7 @@ services:
       S3_ENDPOINT: seaweedfs:8333
       S3_PUBLIC_URL: http://localhost:8333
       S3_BUCKET: ${S3_BUCKET:-hls-output}
+      UDP_INPUT_PORT: ${UDP_INPUT_PORT:-1236}
       AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:?Set AWS_ACCESS_KEY_ID in .env}
       AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:?Set AWS_SECRET_ACCESS_KEY in .env}
     depends_on:
@@ -32,6 +33,7 @@ services:
       S3_ENDPOINT: seaweedfs:8333
       S3_PUBLIC_URL: http://localhost:8333
       S3_BUCKET: ${S3_BUCKET:-hls-output}
+      UDP_INPUT_PORT: ${UDP_INPUT_PORT:-1236}
       AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:?Set AWS_ACCESS_KEY_ID in .env}
       AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:?Set AWS_SECRET_ACCESS_KEY in .env}
       WORK_VOLUME: transcoder_work

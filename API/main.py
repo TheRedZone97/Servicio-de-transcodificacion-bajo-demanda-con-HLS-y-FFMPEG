@@ -1,6 +1,6 @@
 import os
 import redis
-from pydantic import BaseModel, HttpUrl
+from pydantic import BaseModel, Field, HttpUrl, TypeAdapter, ValidationError
 import json
 from uuid import uuid4
 from fastapi import FastAPI, status, HTTPException
@@ -25,7 +25,13 @@ S3_PUBLIC_URL = os.getenv("S3_PUBLIC_URL", f"http://{S3_ENDPOINT}")
 S3_BUCKET = os.getenv("S3_BUCKET", "hls-output")
 S3_ACCESS_KEY = os.getenv("AWS_ACCESS_KEY_ID")
 S3_SECRET_KEY = os.getenv("AWS_SECRET_ACCESS_KEY")
+UDP_INPUT_PORT = int(os.getenv("UDP_INPUT_PORT", "1236"))
+MAX_CAPTURE_DURATION_MINUTES = 30
 
+if not 1 <= UDP_INPUT_PORT <= 65535:
+    raise ValueError("UDP_INPUT_PORT debe estar entre 1 y 65535.")
+
+http_url_adapter = TypeAdapter(HttpUrl)
 
 redis_client = redis.Redis(host=REDIS_HOST, port=REDIS_PORT, decode_responses=True)
 
@@ -37,7 +43,12 @@ def frontend() -> FileResponse:
     return FileResponse(frontend_index)
 
 class CreateJobRequest(BaseModel):
-    video_url: HttpUrl
+    video_url: str
+    capture_duration_minutes: Optional[int] = Field(
+        default=None,
+        ge=1,
+        le=MAX_CAPTURE_DURATION_MINUTES,
+    )
 
 class CreateJobResponse(BaseModel):
     job_id: str
@@ -62,28 +73,79 @@ class StoredVideoResponse(BaseModel):
     playlist_url: str
     created_at: Optional[datetime] = None
 
+
+def validate_source_request(
+    request: CreateJobRequest,
+) -> tuple[str, str, Optional[int]]:
+    source_url = request.video_url.strip()
+    udp_input_url = f"udp://@:{UDP_INPUT_PORT}"
+
+    if source_url.lower().startswith("udp://"):
+        if source_url != udp_input_url:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"Para UDP usa exactamente {udp_input_url}.",
+            )
+        if request.capture_duration_minutes is None:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="Indica la duración de captura UDP en minutos (1-30).",
+            )
+        return (
+            udp_input_url,
+            "udp",
+            request.capture_duration_minutes * 60,
+        )
+
+    if request.capture_duration_minutes is not None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="La duración de captura solo se usa con una fuente UDP.",
+        )
+
+    try:
+        validated_url = http_url_adapter.validate_python(source_url)
+    except ValidationError as error:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="La fuente debe ser una URL HTTP/HTTPS o la URL UDP configurada.",
+        ) from error
+
+    return str(validated_url), "http", None
+
+
 @app.post(
     "/transcode",
     status_code=status.HTTP_202_ACCEPTED,
     response_model=CreateJobResponse,
 )
 def create_job(request: CreateJobRequest) -> CreateJobResponse:
+    video_url, source_type, capture_duration_seconds = validate_source_request(
+        request
+    )
     job_id = str(uuid4())
-    video_url = str(request.video_url)
     created_at = datetime.now(timezone.utc).isoformat()
-    job = {"job_id": job_id, "video_url": video_url}
+    job = {
+        "job_id": job_id,
+        "video_url": video_url,
+        "source_type": source_type,
+    }
+    job_data = {
+        "job_id": job_id,
+        "video_url": video_url,
+        "status": "queued",
+        "progress": 0,
+        "created_at": created_at,
+    }
+    if capture_duration_seconds is not None:
+        job["capture_duration_seconds"] = capture_duration_seconds
+        job_data["capture_duration_seconds"] = capture_duration_seconds
 
     try:
         with redis_client.pipeline(transaction=True) as pipe:
             pipe.hset(
                 f"job:{job_id}",
-                mapping={
-                    "job_id": job_id,
-                    "video_url": video_url,
-                    "status": "queued",
-                    "progress": 0,
-                    "created_at": created_at,
-                },
+                mapping=job_data,
             )
             pipe.lpush(RECENT_JOBS_KEY, job_id)
             pipe.ltrim(RECENT_JOBS_KEY, 0, MAX_RECENT_JOBS - 1)
