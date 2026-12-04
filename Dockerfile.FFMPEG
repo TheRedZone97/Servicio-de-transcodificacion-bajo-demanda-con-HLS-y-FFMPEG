@@ -1,3 +1,5 @@
 FROM ubuntu:22.04
 
 RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg && rm -rf /var/lib/apt/lists/*
+
+RUN ffmpeg -hide_banner -protocols 2>/dev/null | grep -qw srt

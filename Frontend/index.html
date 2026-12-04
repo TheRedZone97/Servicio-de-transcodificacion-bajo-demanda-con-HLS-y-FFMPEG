@@ -415,7 +415,7 @@
 
       <section class="panel manage-panel">
         <h2>Gestionar videos</h2>
-        <p>Ingresa una URL HTTP/HTTPS o una fuente UDP en vivo.</p>
+        <p>Ingresa una URL HTTP/HTTPS o una fuente UDP/SRT en vivo.</p>
 
         <form id="transcode-form">
           <label for="video-url">URL de origen</label>
@@ -425,17 +425,17 @@
             type="text"
             maxlength="2048"
             autocomplete="off"
-            placeholder="https://ejemplo.com/video.mp4 o udp://@:1236"
+            placeholder="https://ejemplo.com/video.mp4, udp://@:1236 o srt://IP_DEL_MAKITO:8250"
             required
           >
           <div id="capture-duration-field" hidden>
-            <label for="capture-duration">Duración de captura UDP (minutos, 1-30)</label>
+            <label for="capture-duration">Duración de captura UDP/SRT (minutos, 1-60)</label>
             <input
               id="capture-duration"
               name="capture_duration_minutes"
               type="number"
               min="1"
-              max="30"
+              max="60"
               step="1"
             >
           </div>
@@ -462,7 +462,7 @@
           </thead>
           <tbody id="recent-jobs-body">
             <tr>
-              <td colspan="4">Cargando historial...</td>
+              <td colspan="5">Cargando historial...</td>
             </tr>
           </tbody>
         </table>
@@ -520,15 +520,16 @@
   const navLinks = document.querySelectorAll(".nav-link");
   let hlsInstance = null;
 
-  function isUdpSource() {
-    return input.value.trim().toLowerCase().startsWith("udp://");
+  function isLiveSource() {
+    const source = input.value.trim().toLowerCase();
+    return source.startsWith("udp://") || source.startsWith("srt://");
   }
 
   function updateCaptureDurationField() {
-    const udpSource = isUdpSource();
-    captureDurationField.hidden = !udpSource;
-    captureDurationInput.required = udpSource;
-    if (!udpSource) {
+    const liveSource = isLiveSource();
+    captureDurationField.hidden = !liveSource;
+    captureDurationInput.required = liveSource;
+    if (!liveSource) {
       captureDurationInput.value = "";
     }
   }
@@ -722,7 +723,7 @@ async function refreshRecentJobs() {
 
     try {
       const requestBody = { video_url: input.value.trim() };
-      if (isUdpSource()) {
+      if (isLiveSource()) {
         requestBody.capture_duration_minutes = Number(captureDurationInput.value);
       }
 

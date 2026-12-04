@@ -4,13 +4,13 @@ import time
 import redis
 import ipaddress
 import socket
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 from pathlib import Path
 import requests
 from tempfile import TemporaryDirectory
 import docker
 from minio import Minio
-from minio.error import MinioException
+from minio.error import MinioException, S3Error
 from urllib3.exceptions import HTTPError as Urllib3HTTPError
 from dotenv import load_dotenv
 from docker.types import LogConfig
@@ -30,10 +30,52 @@ S3_SECRET_KEY = os.getenv("AWS_SECRET_ACCESS_KEY")
 S3_BUCKET = os.getenv("S3_BUCKET", "hls-output")
 WORK_VOLUME = os.getenv("WORK_VOLUME", "transcoder_work")
 UDP_INPUT_PORT = int(os.getenv("UDP_INPUT_PORT", "1236"))
-MAX_CAPTURE_DURATION_SECONDS = 30 * 60
+UDP_FIFO_SIZE_PACKETS = 65_536
+SRT_LATENCY_MICROSECONDS = 1_000_000
+SRT_LISTENER_HOST = os.getenv("SRT_LISTENER_HOST", "").strip()
+SRT_LISTENER_PORT = int(os.getenv("SRT_LISTENER_PORT", "8250"))
+SRT_PASSPHRASE = os.getenv("SRT_PASSPHRASE", "")
+SRT_PBKEYLEN = os.getenv("SRT_PBKEYLEN", "16")
+MAX_CAPTURE_DURATION_SECONDS = 60 * 60
 
 if not 1 <= UDP_INPUT_PORT <= 65535:
     raise ValueError("UDP_INPUT_PORT debe estar entre 1 y 65535.")
+if not 1 <= SRT_LISTENER_PORT <= 65535:
+    raise ValueError("SRT_LISTENER_PORT debe estar entre 1 y 65535.")
+
+
+def redact_srt_passphrase(value: str) -> str:
+    if not SRT_PASSPHRASE:
+        return value
+    encoded_passphrase = quote(SRT_PASSPHRASE, safe="")
+    return value.replace(encoded_passphrase, "[redacted]").replace(
+        SRT_PASSPHRASE,
+        "[redacted]",
+    )
+
+
+def build_srt_caller_url() -> str:
+    if not SRT_LISTENER_HOST:
+        raise ValueError("Configura SRT_LISTENER_HOST en .env.")
+
+    srt_url = (
+        f"srt://{SRT_LISTENER_HOST}:{SRT_LISTENER_PORT}"
+        f"?mode=caller&transtype=live"
+        f"&latency={SRT_LATENCY_MICROSECONDS}"
+    )
+    if not SRT_PASSPHRASE:
+        return srt_url
+    if not 10 <= len(SRT_PASSPHRASE) <= 79:
+        raise ValueError(
+            "SRT_PASSPHRASE debe tener entre 10 y 79 caracteres."
+        )
+    if SRT_PBKEYLEN not in {"16", "24", "32"}:
+        raise ValueError("SRT_PBKEYLEN debe ser 16, 24 o 32.")
+
+    return (
+        f"{srt_url}&passphrase={quote(SRT_PASSPHRASE, safe='')}"
+        f"&pbkeylen={SRT_PBKEYLEN}"
+    )
 
 def validate_public_video_url(video_url: str) -> None:
     parsed_url = urlsplit(video_url)
@@ -139,7 +181,8 @@ def run_ffmpeg_to_hls(
     redis_client: redis.Redis,
     input_source: str,
     duration_seconds: float,
-    udp_input: bool = False,
+    live_input: bool = False,
+    publish_udp_port: bool = False,
 ) -> Path:
     output_dir = working_dir / "hls"
     output_dir.mkdir()
@@ -153,7 +196,7 @@ def run_ffmpeg_to_hls(
             "ffmpeg",
             "-hide_banner",
             "-loglevel",
-            "error",
+            "info",
             "-nostats",
             "-progress",
             "pipe:1",
@@ -163,9 +206,9 @@ def run_ffmpeg_to_hls(
             "-i",
             input_source,
         ]
-        if udp_input:
+        if live_input:
             command.extend(["-t", str(duration_seconds)])
-            # Bound wall-clock time too, in case the UDP stream stalls.
+            # Bound wall-clock time too, in case the live input stalls.
             command = [
                 "timeout",
                 "--signal=INT",
@@ -200,14 +243,23 @@ def run_ffmpeg_to_hls(
                     "mode": "rw",
                 }
             },
-            network_mode="bridge" if udp_input else "none",
-            ports={f"{UDP_INPUT_PORT}/udp": UDP_INPUT_PORT} if udp_input else None,
+            network_mode="bridge" if live_input else "none",
+            ports=(
+                {f"{UDP_INPUT_PORT}/udp": UDP_INPUT_PORT}
+                if publish_udp_port
+                else None
+            ),
             detach=True,
         )
 
         for output in container.logs(stream=True, follow=True):
             for line in output.decode("utf-8", errors="replace").splitlines():
                 if not line.startswith("out_time="):
+                    if line and "=" not in line:
+                        print(
+                            f"FFmpeg {job_id}: "
+                            f"{redact_srt_passphrase(line)}"
+                        )
                     continue
 
                 timestamp = line.partition("=")[2]
@@ -231,7 +283,7 @@ def run_ffmpeg_to_hls(
                     last_progress = progress
 
         result = container.wait()
-        expected_exit_codes = {0, 124} if udp_input else {0}
+        expected_exit_codes = {0, 124} if live_input else {0}
         if result.get("StatusCode") not in expected_exit_codes:
             raise RuntimeError(
                 f"FFmpeg terminó con código {result.get('StatusCode')}."
@@ -272,15 +324,38 @@ def transcode_udp_stream_to_hls(
     duration_seconds: int,
 ) -> Path:
     if not 60 <= duration_seconds <= MAX_CAPTURE_DURATION_SECONDS:
-        raise ValueError("La captura UDP debe durar entre 1 y 30 minutos.")
+        raise ValueError("La captura UDP debe durar entre 1 y 60 minutos.")
 
     return run_ffmpeg_to_hls(
         working_dir,
         job_id,
         redis_client,
-        f"udp://@:{UDP_INPUT_PORT}",
+        (
+            f"udp://@:{UDP_INPUT_PORT}"
+            f"?fifo_size={UDP_FIFO_SIZE_PACKETS}&overrun_nonfatal=1"
+        ),
         duration_seconds,
-        udp_input=True,
+        live_input=True,
+        publish_udp_port=True,
+    )
+
+
+def transcode_srt_stream_to_hls(
+    working_dir: Path,
+    job_id: str,
+    redis_client: redis.Redis,
+    duration_seconds: int,
+) -> Path:
+    if not 60 <= duration_seconds <= MAX_CAPTURE_DURATION_SECONDS:
+        raise ValueError("La captura SRT debe durar entre 1 y 60 minutos.")
+
+    return run_ffmpeg_to_hls(
+        working_dir,
+        job_id,
+        redis_client,
+        build_srt_caller_url(),
+        duration_seconds,
+        live_input=True,
     )
 
 
@@ -320,11 +395,45 @@ def upload_hls_to_storage(
     )
 
 
+def ensure_public_hls_read_policy(s3_client: Minio, bucket_name: str) -> None:
+    try:
+        policy = json.loads(s3_client.get_bucket_policy(bucket_name))
+    except S3Error as error:
+        if error.code != "NoSuchBucketPolicy":
+            raise
+        policy = {}
+
+    statements = policy.get("Statement", [])
+    if isinstance(statements, dict):
+        statements = [statements]
+    if not isinstance(statements, list):
+        raise ValueError(f"Política S3 inválida para el bucket {bucket_name}.")
+
+    statements = [
+        statement
+        for statement in statements
+        if statement.get("Sid") != "PublicHlsReadOnly"
+    ]
+    statements.append(
+        {
+            "Sid": "PublicHlsReadOnly",
+            "Effect": "Allow",
+            "Principal": "*",
+            "Action": "s3:GetObject",
+            "Resource": f"arn:aws:s3:::{bucket_name}/jobs/*",
+        }
+    )
+    policy["Version"] = policy.get("Version", "2012-10-17")
+    policy["Statement"] = statements
+    s3_client.set_bucket_policy(bucket_name, json.dumps(policy))
+
+
 def main():
     client = redis.Redis(
         host=REDIS_HOST,
         port=REDIS_PORT,
         decode_responses=True,
+        socket_timeout=None,
     )
     client.ping()
     if not S3_ACCESS_KEY or not S3_SECRET_KEY:
@@ -341,6 +450,7 @@ def main():
 
     if not s3_client.bucket_exists(S3_BUCKET):
         raise RuntimeError(f"No existe el bucket S3: {S3_BUCKET}")
+    ensure_public_hls_read_policy(s3_client, S3_BUCKET)
     print(f"Worker escuchando la cola {QUEUE_NAME}")
 
 
@@ -370,6 +480,18 @@ def main():
                             "El trabajo UDP no tiene una duración de captura válida."
                         )
                     playlist_path = transcode_udp_stream_to_hls(
+                        working_dir,
+                        job_id,
+                        client,
+                        duration_seconds,
+                    )
+                elif source_type == "srt":
+                    duration_seconds = job.get("capture_duration_seconds")
+                    if not isinstance(duration_seconds, int):
+                        raise ValueError(
+                            "El trabajo SRT no tiene una duración de captura válida."
+                        )
+                    playlist_path = transcode_srt_stream_to_hls(
                         working_dir,
                         job_id,
                         client,
@@ -413,11 +535,13 @@ def main():
             RuntimeError,) as error:
             
             client.hset(f"job:{job_id}", mapping={"status": "failed"})
-            detail = (
-                type(error).__name__
-                if isinstance(error, requests.RequestException)
-                else str(error)
-            )
+            if isinstance(error, docker.errors.APIError):
+                detail = str(error)
+            elif isinstance(error, requests.RequestException):
+                detail = type(error).__name__
+            else:
+                detail = str(error)
+            detail = redact_srt_passphrase(detail)
             print(f"Trabajo {job_id} falló: {detail}")
             continue
 

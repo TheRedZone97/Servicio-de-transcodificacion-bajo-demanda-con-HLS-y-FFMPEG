@@ -14,6 +14,8 @@ services:
       S3_PUBLIC_URL: http://localhost:8333
       S3_BUCKET: ${S3_BUCKET:-hls-output}
       UDP_INPUT_PORT: ${UDP_INPUT_PORT:-1236}
+      SRT_LISTENER_HOST: ${SRT_LISTENER_HOST:-}
+      SRT_LISTENER_PORT: ${SRT_LISTENER_PORT:-8250}
       AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:?Set AWS_ACCESS_KEY_ID in .env}
       AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:?Set AWS_SECRET_ACCESS_KEY in .env}
     depends_on:
@@ -34,6 +36,10 @@ services:
       S3_PUBLIC_URL: http://localhost:8333
       S3_BUCKET: ${S3_BUCKET:-hls-output}
       UDP_INPUT_PORT: ${UDP_INPUT_PORT:-1236}
+      SRT_LISTENER_HOST: ${SRT_LISTENER_HOST:-}
+      SRT_LISTENER_PORT: ${SRT_LISTENER_PORT:-8250}
+      SRT_PASSPHRASE: ${SRT_PASSPHRASE:-}
+      SRT_PBKEYLEN: ${SRT_PBKEYLEN:-16}
       AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:?Set AWS_ACCESS_KEY_ID in .env}
       AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:?Set AWS_SECRET_ACCESS_KEY in .env}
       WORK_VOLUME: transcoder_work
@@ -48,6 +54,11 @@ services:
   seaweedfs:
     image: chrislusf/seaweedfs:latest
     container_name: vod_transcoder_seaweedfs
+    command:
+      - server
+      - -dir=/data
+      - -s3
+      - -s3.allowedOrigins=http://localhost:8000,http://127.0.0.1:8000
     ports:
       - "127.0.0.1:8333:8333"
       - "127.0.0.1:8888:8888"

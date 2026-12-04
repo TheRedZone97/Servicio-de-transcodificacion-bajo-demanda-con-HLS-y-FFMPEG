@@ -26,10 +26,14 @@ S3_BUCKET = os.getenv("S3_BUCKET", "hls-output")
 S3_ACCESS_KEY = os.getenv("AWS_ACCESS_KEY_ID")
 S3_SECRET_KEY = os.getenv("AWS_SECRET_ACCESS_KEY")
 UDP_INPUT_PORT = int(os.getenv("UDP_INPUT_PORT", "1236"))
-MAX_CAPTURE_DURATION_MINUTES = 30
+SRT_LISTENER_HOST = os.getenv("SRT_LISTENER_HOST", "").strip()
+SRT_LISTENER_PORT = int(os.getenv("SRT_LISTENER_PORT", "8250"))
+MAX_CAPTURE_DURATION_MINUTES = 60
 
 if not 1 <= UDP_INPUT_PORT <= 65535:
     raise ValueError("UDP_INPUT_PORT debe estar entre 1 y 65535.")
+if not 1 <= SRT_LISTENER_PORT <= 65535:
+    raise ValueError("SRT_LISTENER_PORT debe estar entre 1 y 65535.")
 
 http_url_adapter = TypeAdapter(HttpUrl)
 
@@ -78,29 +82,57 @@ def validate_source_request(
     request: CreateJobRequest,
 ) -> tuple[str, str, Optional[int]]:
     source_url = request.video_url.strip()
-    udp_input_url = f"udp://@:{UDP_INPUT_PORT}"
+    source_scheme = source_url.partition("://")[0].lower()
 
-    if source_url.lower().startswith("udp://"):
-        if source_url != udp_input_url:
+    if source_scheme == "udp":
+        expected_url = f"udp://@:{UDP_INPUT_PORT}"
+        if source_url != expected_url:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                detail=f"Para UDP usa exactamente {udp_input_url}.",
+                detail=f"Para UDP usa exactamente {expected_url}.",
             )
         if request.capture_duration_minutes is None:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                detail="Indica la duración de captura UDP en minutos (1-30).",
+                detail=(
+                    "Indica la duración de captura UDP en minutos (1-60)."
+                ),
             )
         return (
-            udp_input_url,
+            expected_url,
             "udp",
+            request.capture_duration_minutes * 60,
+        )
+
+    if source_scheme == "srt":
+        if not SRT_LISTENER_HOST:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Configura SRT_LISTENER_HOST para usar una fuente SRT.",
+            )
+        expected_url = f"srt://{SRT_LISTENER_HOST}:{SRT_LISTENER_PORT}"
+        if source_url != expected_url:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"Para SRT usa exactamente {expected_url}.",
+            )
+        if request.capture_duration_minutes is None:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="Indica la duración de captura SRT en minutos (1-60).",
+            )
+        return (
+            expected_url,
+            "srt",
             request.capture_duration_minutes * 60,
         )
 
     if request.capture_duration_minutes is not None:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail="La duración de captura solo se usa con una fuente UDP.",
+            detail=(
+                "La duración de captura solo se usa con una fuente UDP o SRT."
+            ),
         )
 
     try:
@@ -108,7 +140,9 @@ def validate_source_request(
     except ValidationError as error:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail="La fuente debe ser una URL HTTP/HTTPS o la URL UDP configurada.",
+            detail=(
+                "La fuente debe ser HTTP/HTTPS o el listener UDP/SRT configurado."
+            ),
         ) from error
 
     return str(validated_url), "http", None
