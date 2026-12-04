@@ -415,17 +415,30 @@
 
       <section class="panel manage-panel">
         <h2>Gestionar videos</h2>
-        <p>Ingresa la URL del video para iniciar el procesamiento.</p>
+        <p>Ingresa una URL HTTP/HTTPS o una fuente UDP/SRT en vivo.</p>
 
         <form id="transcode-form">
-          <label for="video-url">URL del video</label>
+          <label for="video-url">URL de origen</label>
           <input
             id="video-url"
             name="video_url"
-            type="url"
-            placeholder="https://ejemplo.com/video.mp4"
+            type="text"
+            maxlength="2048"
+            autocomplete="off"
+            placeholder="https://ejemplo.com/video.mp4, udp://@:1236 o srt://IP_DEL_MAKITO:8250"
             required
           >
+          <div id="capture-duration-field" hidden>
+            <label for="capture-duration">Duración de captura UDP/SRT (minutos, 1-60)</label>
+            <input
+              id="capture-duration"
+              name="capture_duration_minutes"
+              type="number"
+              min="1"
+              max="60"
+              step="1"
+            >
+          </div>
           <button type="submit">Iniciar procesamiento</button>
         </form>
       </section>
@@ -449,7 +462,7 @@
           </thead>
           <tbody id="recent-jobs-body">
             <tr>
-              <td colspan="4">Cargando historial...</td>
+              <td colspan="5">Cargando historial...</td>
             </tr>
           </tbody>
         </table>
@@ -494,6 +507,8 @@
 <script>
   const form = document.getElementById("transcode-form");
   const input = document.getElementById("video-url");
+  const captureDurationField = document.getElementById("capture-duration-field");
+  const captureDurationInput = document.getElementById("capture-duration");
   const button = form.querySelector('button[type="submit"]');
   const result = document.getElementById("result");
   const progressBar = document.getElementById("progress-bar");
@@ -504,6 +519,20 @@
   const videoLibraryView = document.getElementById("video-library");
   const navLinks = document.querySelectorAll(".nav-link");
   let hlsInstance = null;
+
+  function isLiveSource() {
+    const source = input.value.trim().toLowerCase();
+    return source.startsWith("udp://") || source.startsWith("srt://");
+  }
+
+  function updateCaptureDurationField() {
+    const liveSource = isLiveSource();
+    captureDurationField.hidden = !liveSource;
+    captureDurationInput.required = liveSource;
+    if (!liveSource) {
+      captureDurationInput.value = "";
+    }
+  }
 
   navLinks.forEach((link) => {
   link.addEventListener("click", (event) => {
@@ -685,16 +714,23 @@ async function refreshRecentJobs() {
   }
   refreshRecentJobs();
   loadStoredVideos();
+  input.addEventListener("input", updateCaptureDurationField);
+  updateCaptureDurationField();
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
     button.disabled = true;
     result.textContent = "Enviando trabajo...";
 
     try {
+      const requestBody = { video_url: input.value.trim() };
+      if (isLiveSource()) {
+        requestBody.capture_duration_minutes = Number(captureDurationInput.value);
+      }
+
       const response = await fetch("/transcode", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ video_url: input.value.trim() })
+        body: JSON.stringify(requestBody)
       });
       const data = await response.json();
 
