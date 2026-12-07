@@ -12,6 +12,9 @@ from dotenv import load_dotenv
 from minio import Minio
 from minio.error import MinioException
 from urllib3.exceptions import HTTPError
+from fastapi.staticfiles import StaticFiles
+
+
 
 load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 
@@ -40,6 +43,13 @@ http_url_adapter = TypeAdapter(HttpUrl)
 redis_client = redis.Redis(host=REDIS_HOST, port=REDIS_PORT, decode_responses=True)
 
 app = FastAPI(title = "Servicio de Transcodificación")
+app.mount(
+    "/static",
+    StaticFiles(
+        directory=Path(__file__).resolve().parent.parent / "Frontend"
+    ),
+    name="static",
+)
 
 @app.get("/", include_in_schema=False)
 def frontend() -> FileResponse:

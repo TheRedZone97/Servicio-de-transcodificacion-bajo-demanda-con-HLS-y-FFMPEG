@@ -2,18 +2,18 @@ import json
 import os
 import time
 import redis
-import ipaddress
-import socket
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote
 from pathlib import Path
-import requests
 from tempfile import TemporaryDirectory
 import docker
 from minio import Minio
-from minio.error import MinioException, S3Error
+from minio.error import MinioException
 from urllib3.exceptions import HTTPError as Urllib3HTTPError
 from dotenv import load_dotenv
-from docker.types import LogConfig
+from .storage import ensure_public_hls_read_policy, upload_hls_to_storage
+from .downloader import download_video
+from .probe import get_video_duration as _get_video_duration
+from .transcoder import run_ffmpeg_to_hls as _run_ffmpeg_to_hls
 
 
 load_dotenv(Path(__file__).resolve().parents[1] / ".env")
@@ -21,7 +21,6 @@ load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 REDIS_HOST = os.getenv("REDIS_HOST", "localhost")
 REDIS_PORT = int(os.getenv("REDIS_PORT", "6379"))
 QUEUE_NAME = os.getenv("REDIS_QUEUE", "transcode_jobs")
-MAX_DOWNLOAD_BYTES = 1_000_000_000
 FFMPEG_IMAGE = "local/ffmpeg-transcoder:dev"
 S3_ENDPOINT = os.getenv("S3_ENDPOINT", "127.0.0.1:8333")
 S3_PUBLIC_URL = os.getenv("S3_PUBLIC_URL", f"http://{S3_ENDPOINT}")
@@ -76,104 +75,8 @@ def build_srt_caller_url() -> str:
         f"{srt_url}&passphrase={quote(SRT_PASSPHRASE, safe='')}"
         f"&pbkeylen={SRT_PBKEYLEN}"
     )
-
-def validate_public_video_url(video_url: str) -> None:
-    parsed_url = urlsplit(video_url)
-
-    if parsed_url.scheme not in {"http", "https"} or not parsed_url.hostname:
-        raise ValueError("La URL debe ser HTTP o HTTPS.")
-
-    addresses = socket.getaddrinfo(
-        parsed_url.hostname,
-        None,
-        type=socket.SOCK_STREAM,
-    )
-
-    if not addresses:
-        raise ValueError("No se pudo resolver el host de la URL.")
-
-    for address in addresses:
-        ip_address = ipaddress.ip_address(address[4][0])
-        if not ip_address.is_global:
-            raise ValueError("La URL debe apuntar a una dirección pública.")
-def download_video(video_url: str, destination: Path) -> int:
-    validate_public_video_url(video_url)
-    downloaded_bytes = 0
-
-    with requests.get(
-        video_url,
-        stream=True,
-        timeout=(5, 30),
-        allow_redirects=False,
-    ) as response:
-        if 300 <= response.status_code < 400:
-            raise ValueError("No se permiten redirecciones.")
-
-        response.raise_for_status()
-
-        content_type = response.headers.get("Content-Type", "").split(";", 1)[0].lower()
-        if not (
-            content_type.startswith("video/")
-            or content_type == "application/octet-stream"
-        ):
-            raise ValueError("La URL no devolvió un archivo de video.")
-
-        content_length = response.headers.get("Content-Length")
-        if content_length and int(content_length) > MAX_DOWNLOAD_BYTES:
-            raise ValueError("El video supera el límite de 1 GB.")
-
-        with destination.open("wb") as video_file:
-            for chunk in response.iter_content(chunk_size=1024 * 1024):
-                if not chunk:
-                    continue
-
-                downloaded_bytes += len(chunk)
-                if downloaded_bytes > MAX_DOWNLOAD_BYTES:
-                    raise ValueError("El video supera el límite de 1 GB.")
-
-                video_file.write(chunk)
-
-    return downloaded_bytes
-
 def get_video_duration(working_dir: Path) -> float:
-    docker_client = docker.from_env()
-    try:
-        output = docker_client.containers.run(
-            log_config=LogConfig(type="json-file"),
-            image=FFMPEG_IMAGE,
-            command=[
-                "ffprobe",
-                "-v",
-                "error",
-                "-show_entries",
-                "format=duration",
-                "-of",
-                "default=noprint_wrappers=1:nokey=1",
-                str(working_dir / "source_video")
-            ],
-            volumes={
-                WORK_VOLUME: {
-                    "bind": "/shared-work",
-                    "mode": "rw",
-                }
-            },
-            network_mode="none",
-            remove=True,
-        )
-    finally:
-        docker_client.close()
-
-    try:
-        duration_seconds = float(output.decode("utf-8").strip())
-    except (UnicodeDecodeError, ValueError) as error:
-        raise RuntimeError(
-            "FFprobe no pudo determinar la duración del video."
-        ) from error
-
-    if not duration_seconds > 0:
-        raise RuntimeError("La duración del video no es válida.")
-
-    return duration_seconds
+    return _get_video_duration(working_dir, FFMPEG_IMAGE, WORK_VOLUME)
 
 def run_ffmpeg_to_hls(
     working_dir: Path,
@@ -184,122 +87,19 @@ def run_ffmpeg_to_hls(
     live_input: bool = False,
     publish_udp_port: bool = False,
 ) -> Path:
-    output_dir = working_dir / "hls"
-    output_dir.mkdir()
-
-    docker_client = docker.from_env()
-    container = None
-    last_progress = -1
-
-    try:
-        command = [
-            "ffmpeg",
-            "-hide_banner",
-            "-loglevel",
-            "info",
-            "-nostats",
-            "-progress",
-            "pipe:1",
-            "-stats_period",
-            "1",
-            "-y",
-            "-i",
-            input_source,
-        ]
-        if live_input:
-            command.extend(["-t", str(duration_seconds)])
-            # Bound wall-clock time too, in case the live input stalls.
-            command = [
-                "timeout",
-                "--signal=INT",
-                "--kill-after=10s",
-                f"{duration_seconds}s",
-                *command,
-            ]
-        command.extend([
-            "-c:v",
-            "libx264",
-            "-pix_fmt",
-            "yuv420p",
-            "-c:a",
-            "aac",
-            "-f",
-            "hls",
-            "-hls_time",
-            "10",
-            "-hls_list_size",
-            "0",
-            "-hls_segment_filename",
-            str(output_dir / "segment_%03d.ts"),
-            str(output_dir / "playlist.m3u8"),
-        ])
-
-        container = docker_client.containers.run(
-            image=FFMPEG_IMAGE,
-            command=command,
-            volumes={
-                WORK_VOLUME: {
-                    "bind": "/shared-work",
-                    "mode": "rw",
-                }
-            },
-            network_mode="bridge" if live_input else "none",
-            ports=(
-                {f"{UDP_INPUT_PORT}/udp": UDP_INPUT_PORT}
-                if publish_udp_port
-                else None
-            ),
-            detach=True,
-        )
-
-        for output in container.logs(stream=True, follow=True):
-            for line in output.decode("utf-8", errors="replace").splitlines():
-                if not line.startswith("out_time="):
-                    if line and "=" not in line:
-                        print(
-                            f"FFmpeg {job_id}: "
-                            f"{redact_srt_passphrase(line)}"
-                        )
-                    continue
-
-                timestamp = line.partition("=")[2]
-                try:
-                    hours, minutes, seconds = timestamp.split(":")
-                    elapsed_seconds = (
-                        int(hours) * 3600 + int(minutes) * 60 + float(seconds)
-                    )
-                except ValueError:
-                    continue
-
-                progress = max(
-                    0,
-                    min(99, int(elapsed_seconds / duration_seconds * 100)),
-                )
-                if progress > last_progress:
-                    redis_client.hset(
-                        f"job:{job_id}",
-                        mapping={"progress": progress},
-                    )
-                    last_progress = progress
-
-        result = container.wait()
-        expected_exit_codes = {0, 124} if live_input else {0}
-        if result.get("StatusCode") not in expected_exit_codes:
-            raise RuntimeError(
-                f"FFmpeg terminó con código {result.get('StatusCode')}."
-            )
-    finally:
-        try:
-            if container is not None:
-                container.remove(force=True)
-        finally:
-            docker_client.close()
-
-    playlist_path = output_dir / "playlist.m3u8"
-    if not playlist_path.is_file():
-        raise RuntimeError("FFmpeg no generó la playlist HLS.")
-
-    return playlist_path
+    return _run_ffmpeg_to_hls(
+        working_dir,
+        job_id,
+        redis_client,
+        input_source,
+        duration_seconds,
+        live_input=live_input,
+        publish_udp_port=publish_udp_port,
+        ffmpeg_image=FFMPEG_IMAGE,
+        work_volume=WORK_VOLUME,
+        udp_input_port=UDP_INPUT_PORT,
+        redact_passphrase=redact_srt_passphrase,
+    )
 
 
 def transcode_to_hls(
@@ -359,73 +159,10 @@ def transcode_srt_stream_to_hls(
     )
 
 
-def upload_hls_to_storage(
-    s3_client: Minio,
-    hls_dir: Path,
-    job_id: str,
-) -> str:
-    playlist_path = hls_dir / "playlist.m3u8"
-    segment_paths = sorted(hls_dir.glob("segment_*.ts"))
-
-    if not playlist_path.is_file():
-        raise RuntimeError("No se encontró la playlist HLS.")
-    if not segment_paths:
-        raise RuntimeError("No se encontraron segmentos HLS.")
-
-    object_prefix = f"jobs/{job_id}/"
-
-    for segment_path in segment_paths:
-        s3_client.fput_object(
-            S3_BUCKET,
-            f"{object_prefix}{segment_path.name}",
-            str(segment_path),
-            content_type="video/mp2t",
-        )
-
-    s3_client.fput_object(
-        S3_BUCKET,
-        f"{object_prefix}{playlist_path.name}",
-        str(playlist_path),
-        content_type="application/vnd.apple.mpegurl",
-    )
-
-    return (
-        f"{S3_PUBLIC_URL.rstrip('/')}/{S3_BUCKET}/"
-        f"{object_prefix}{playlist_path.name}"
-    )
 
 
-def ensure_public_hls_read_policy(s3_client: Minio, bucket_name: str) -> None:
-    try:
-        policy = json.loads(s3_client.get_bucket_policy(bucket_name))
-    except S3Error as error:
-        if error.code != "NoSuchBucketPolicy":
-            raise
-        policy = {}
 
-    statements = policy.get("Statement", [])
-    if isinstance(statements, dict):
-        statements = [statements]
-    if not isinstance(statements, list):
-        raise ValueError(f"Política S3 inválida para el bucket {bucket_name}.")
 
-    statements = [
-        statement
-        for statement in statements
-        if statement.get("Sid") != "PublicHlsReadOnly"
-    ]
-    statements.append(
-        {
-            "Sid": "PublicHlsReadOnly",
-            "Effect": "Allow",
-            "Principal": "*",
-            "Action": "s3:GetObject",
-            "Resource": f"arn:aws:s3:::{bucket_name}/jobs/*",
-        }
-    )
-    policy["Version"] = policy.get("Version", "2012-10-17")
-    policy["Statement"] = statements
-    s3_client.set_bucket_policy(bucket_name, json.dumps(policy))
 
 
 def main():
@@ -516,6 +253,8 @@ def main():
                     s3_client,
                     playlist_path.parent,
                     job_id,
+                    S3_BUCKET,
+                    S3_PUBLIC_URL,
                 )
                 print(f"Playlist HLS almacenada: {playlist_url}")
             client.hset(
