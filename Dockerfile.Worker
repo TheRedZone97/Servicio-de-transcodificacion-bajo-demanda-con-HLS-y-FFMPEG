@@ -7,4 +7,4 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY Worker ./Worker
 
-CMD ["python", "-u", "Worker/worker.py"]
+CMD ["python", "-u", "-m", "Worker.worker"]
